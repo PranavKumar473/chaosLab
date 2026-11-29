@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-api
+  namespace: chaoslab
+  labels:
+    app: shop-api
+    tier: backend
+    app.kubernetes.io/part-of: chaoslab
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: shop-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: shop-api
+        tier: backend
+        app.kubernetes.io/part-of: chaoslab
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: shop-api
+          image: pranav0708/shop-api:1.0
+          envFrom:
+            - configMapRef:
+                name: shop-config
+          ports:
+            - containerPort: 5000
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 5000
+            periodSeconds: 3
+            timeoutSeconds: 1
+            failureThreshold: 1
+          securityContext:
+            allowPrivilegeEscalation: false

@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: prober
+  namespace: chaoslab
+  labels:
+    role: prober
+    app.kubernetes.io/part-of: chaoslab
+spec:
+  containers:
+    - name: agent
+      image: pranav0708/fault-agent:1.0
+      env:
+        - name: FAULT
+          value: idle
+      resources:
+        requests:
+          cpu: 50m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 64Mi
+  restartPolicy: Always

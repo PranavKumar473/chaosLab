@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memory-hog
+  namespace: chaoslab
+  labels:
+    role: fault
+    app.kubernetes.io/part-of: chaoslab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      role: memory-hog
+  template:
+    metadata:
+      labels:
+        role: memory-hog
+        app.kubernetes.io/part-of: chaoslab
+    spec:
+      containers:
+        - name: hog
+          image: pranav0708/fault-agent:1.0
+          env:
+            - name: FAULT
+              value: memory
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+      restartPolicy: Always

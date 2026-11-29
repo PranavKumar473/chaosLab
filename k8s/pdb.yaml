@@ -1,0 +1,12 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: shop-api
+  namespace: chaoslab
+  labels:
+    app.kubernetes.io/part-of: chaoslab
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: shop-api

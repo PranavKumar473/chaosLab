@@ -1,0 +1,36 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cpu-load
+  namespace: chaoslab
+  labels:
+    role: fault
+    app.kubernetes.io/part-of: chaoslab
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        role: cpu-load
+        app.kubernetes.io/part-of: chaoslab
+    spec:
+      containers:
+        - name: loader
+          image: pranav0708/fault-agent:1.0
+          env:
+            - name: FAULT
+              value: load
+            - name: DURATION
+              value: "120"
+            - name: CONCURRENCY
+              value: "20"
+            - name: TARGET_URL
+              value: "http://shop-api.chaoslab.svc.cluster.local:5000/work"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      restartPolicy: Never

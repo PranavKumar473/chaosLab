@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cpu-stress
+  namespace: chaoslab
+  labels:
+    role: fault
+    app.kubernetes.io/part-of: chaoslab
+spec:
+  containers:
+    - name: stress
+      image: pranav0708/fault-agent:1.0
+      env:
+        - name: FAULT
+          value: cpu
+        - name: CPU_WORKERS
+          value: "4"
+        - name: CPU_LOAD
+          value: "100"
+        - name: DURATION
+          value: "120"
+      resources:
+        requests:
+          cpu: 200m
+          memory: 32Mi
+        limits:
+          cpu: 500m
+          memory: 64Mi
+  restartPolicy: Never

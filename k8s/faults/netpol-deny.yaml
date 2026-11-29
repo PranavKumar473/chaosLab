@@ -1,0 +1,15 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-shop-ingress
+  namespace: chaoslab
+  labels:
+    role: fault
+    app.kubernetes.io/part-of: chaoslab
+spec:
+  podSelector:
+    matchLabels:
+      app: shop-api
+  policyTypes:
+    - Ingress
+  ingress: []
