@@ -1,0 +1,8 @@
+namespace: chaoslab
+app_label: "app=shop-api"
+prober_pod: prober
+service_url: "http://shop-api.chaoslab.svc.cluster.local:5000"
+expected_replicas: 3
+k8s_context: minikube
+reports_dir: "{{ inventory_dir }}/reports"
+recovery_timeout: 120

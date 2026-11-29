@@ -1,0 +1,164 @@
+---
+- name: "Experiment: Container Crash & Liveness Failure"
+  hosts: local
+  gather_facts: false
+  vars:
+    experiment_name: crash
+
+  tasks:
+    # --- Steady State ---
+    - name: "Record steady state"
+      ansible.builtin.include_role:
+        name: steady_state
+
+    - name: Record start time
+      ansible.builtin.set_fact:
+        exp_start: "{{ now(utc=true).isoformat() }}"
+
+    - name: Get target pods
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Pod
+        namespace: "{{ namespace }}"
+        label_selectors:
+          - "{{ app_label }}"
+        field_selectors:
+          - status.phase=Running
+      register: pre_pods
+
+    - name: Pick two different pods
+      ansible.builtin.set_fact:
+        crash_pod: "{{ pre_pods.resources[0].metadata.name }}"
+        liveness_pod: "{{ pre_pods.resources[1].metadata.name }}"
+
+    - name: Get crash pod IP
+      ansible.builtin.set_fact:
+        crash_pod_ip: "{{ pre_pods.resources[0].status.podIP }}"
+        liveness_pod_ip: "{{ pre_pods.resources[1].status.podIP }}"
+
+    - name: Record pre-crash restart counts
+      ansible.builtin.set_fact:
+        crash_restarts_before: "{{ pre_pods.resources[0].status.containerStatuses[0].restartCount }}"
+        liveness_restarts_before: "{{ pre_pods.resources[1].status.containerStatuses[0].restartCount }}"
+
+    # --- Part A: Trigger container crash via /chaos/crash ---
+    - name: "INJECT: Crash container via POST /chaos/crash"
+      kubernetes.core.k8s_exec:
+        context: "{{ k8s_context }}"
+        namespace: "{{ namespace }}"
+        pod: "{{ prober_pod }}"
+        command: "curl -s -X POST --max-time 5 http://{{ crash_pod_ip }}:5000/chaos/crash"
+      register: crash_result
+      ignore_errors: true
+
+    - name: Record crash injection time
+      ansible.builtin.set_fact:
+        crash_inject_time: "{{ now(utc=true).isoformat() }}"
+
+    # --- Part B: Break liveness on another pod ---
+    - name: "INJECT: Break liveness via POST /chaos/break-liveness"
+      kubernetes.core.k8s_exec:
+        context: "{{ k8s_context }}"
+        namespace: "{{ namespace }}"
+        pod: "{{ prober_pod }}"
+        command: "curl -s -X POST --max-time 5 http://{{ liveness_pod_ip }}:5000/chaos/break-liveness"
+      register: liveness_result
+
+    - name: Record liveness injection time
+      ansible.builtin.set_fact:
+        liveness_inject_time: "{{ now(utc=true).isoformat() }}"
+
+    - name: Show injection results
+      ansible.builtin.debug:
+        msg:
+          - "Crash pod {{ crash_pod }}: curl rc={{ crash_result.rc | default('error') }}"
+          - "Liveness pod {{ liveness_pod }}: response={{ liveness_result.stdout | default('none') }}"
+
+    # --- Observe: Wait for both pods to restart ---
+    - name: Wait for crash pod restart count to increase
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Pod
+        namespace: "{{ namespace }}"
+        name: "{{ crash_pod }}"
+      register: crash_pod_status
+      until: >-
+        crash_pod_status.resources | length > 0 and
+        crash_pod_status.resources[0].status.containerStatuses[0].restartCount | int > crash_restarts_before | int
+      retries: 30
+      delay: 5
+
+    - name: Record crash recovery time
+      ansible.builtin.set_fact:
+        crash_recover_time: "{{ now(utc=true).isoformat() }}"
+
+    - name: Wait for liveness pod restart count to increase (probe kills it after ~15s)
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Pod
+        namespace: "{{ namespace }}"
+        name: "{{ liveness_pod }}"
+      register: liveness_pod_status
+      until: >-
+        liveness_pod_status.resources | length > 0 and
+        liveness_pod_status.resources[0].status.containerStatuses[0].restartCount | int > liveness_restarts_before | int
+      retries: 30
+      delay: 5
+
+    - name: Record liveness recovery time
+      ansible.builtin.set_fact:
+        liveness_recover_time: "{{ now(utc=true).isoformat() }}"
+
+    # --- Verify steady state restored ---
+    - name: Wait for all replicas ready
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Deployment
+        namespace: "{{ namespace }}"
+        name: shop-api
+      register: deploy_status
+      until: >-
+        deploy_status.resources[0].status.readyReplicas | default(0) >= expected_replicas
+      retries: 20
+      delay: 5
+
+    - name: "Verify steady state after recovery"
+      ansible.builtin.include_role:
+        name: steady_state
+
+    # --- Report ---
+    - name: Build report
+      ansible.builtin.set_fact:
+        report:
+          experiment: "{{ experiment_name }}"
+          result: passed
+          crash_test:
+            pod: "{{ crash_pod }}"
+            restarts_before: "{{ crash_restarts_before }}"
+            restarts_after: "{{ crash_pod_status.resources[0].status.containerStatuses[0].restartCount }}"
+            mechanism: "Container exited (PID 1 killed), kubelet restarted it"
+          liveness_test:
+            pod: "{{ liveness_pod }}"
+            restarts_before: "{{ liveness_restarts_before }}"
+            restarts_after: "{{ liveness_pod_status.resources[0].status.containerStatuses[0].restartCount }}"
+            mechanism: "Liveness probe failed 3 times (15s), kubelet killed and restarted container"
+          timeline:
+            start: "{{ exp_start }}"
+            crash_injection: "{{ crash_inject_time }}"
+            crash_recovery: "{{ crash_recover_time }}"
+            liveness_injection: "{{ liveness_inject_time }}"
+            liveness_recovery: "{{ liveness_recover_time }}"
+
+    - name: Write report JSON
+      ansible.builtin.copy:
+        content: "{{ report | to_nice_json }}"
+        dest: "{{ reports_dir }}/crash.json"
+        mode: "0644"
+
+    - name: Print summary
+      ansible.builtin.debug:
+        msg: >-
+          CRASH EXPERIMENT: {{ report.result | upper }}
+          — Crash: pod {{ crash_pod }} restarted ({{ crash_restarts_before }}→{{ report.crash_test.restarts_after }}).
+          — Liveness: pod {{ liveness_pod }} restarted ({{ liveness_restarts_before }}→{{ report.liveness_test.restarts_after }}).
+          Report saved to {{ reports_dir }}/crash.json

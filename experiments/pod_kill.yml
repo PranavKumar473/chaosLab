@@ -1,0 +1,127 @@
+---
+- name: "Experiment: Pod Kill Recovery"
+  hosts: local
+  gather_facts: false
+  vars:
+    experiment_name: pod_kill
+
+  tasks:
+    # --- Steady State ---
+    - name: "Record steady state"
+      ansible.builtin.include_role:
+        name: steady_state
+
+    - name: Record start time
+      ansible.builtin.set_fact:
+        exp_start: "{{ now(utc=true).isoformat() }}"
+
+    - name: Get a target pod name
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Pod
+        namespace: "{{ namespace }}"
+        label_selectors:
+          - "{{ app_label }}"
+        field_selectors:
+          - status.phase=Running
+      register: pre_pods
+
+    - name: Pick first pod as target
+      ansible.builtin.set_fact:
+        target_pod: "{{ pre_pods.resources[0].metadata.name }}"
+
+    - name: Show target
+      ansible.builtin.debug:
+        msg: "Killing pod: {{ target_pod }}"
+
+    # --- Inject ---
+    - name: Delete the pod (simulate pod failure)
+      kubernetes.core.k8s:
+        context: "{{ k8s_context }}"
+        state: absent
+        kind: Pod
+        namespace: "{{ namespace }}"
+        name: "{{ target_pod }}"
+
+    - name: Record injection time
+      ansible.builtin.set_fact:
+        inject_time: "{{ now(utc=true).isoformat() }}"
+
+    # --- Observe & Verify Recovery ---
+    - name: Wait for all replicas to be ready again
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Deployment
+        namespace: "{{ namespace }}"
+        name: shop-api
+      register: deploy_status
+      until: >-
+        deploy_status.resources[0].status.readyReplicas | default(0) >= expected_replicas
+      retries: "{{ (recovery_timeout | int / 5) | int }}"
+      delay: 5
+
+    - name: Wait for killed pod to finish terminating
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Pod
+        namespace: "{{ namespace }}"
+        name: "{{ target_pod }}"
+      register: killed_pod_check
+      until: killed_pod_check.resources | length == 0
+      retries: 15
+      delay: 5
+
+    - name: Record recovery time
+      ansible.builtin.set_fact:
+        recover_time: "{{ now(utc=true).isoformat() }}"
+
+    # --- Verify steady state restored ---
+    - name: "Verify steady state after recovery"
+      ansible.builtin.include_role:
+        name: steady_state
+
+    # --- Report ---
+    - name: Get post-recovery pods
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Pod
+        namespace: "{{ namespace }}"
+        label_selectors:
+          - "{{ app_label }}"
+        field_selectors:
+          - status.phase=Running
+      register: post_pods
+
+    - name: Verify killed pod was replaced
+      ansible.builtin.assert:
+        that: target_pod not in (post_pods.resources | map(attribute='metadata.name') | list)
+        fail_msg: "Old pod {{ target_pod }} still exists — ReplicaSet did not replace it"
+        success_msg: "Pod {{ target_pod }} replaced by ReplicaSet"
+
+    - name: Build report
+      ansible.builtin.set_fact:
+        report:
+          experiment: "{{ experiment_name }}"
+          result: passed
+          killed_pod: "{{ target_pod }}"
+          new_pods: "{{ post_pods.resources | map(attribute='metadata.name') | list }}"
+          ready_replicas: "{{ deploy_status.resources[0].status.readyReplicas }}"
+          timeline:
+            start: "{{ exp_start }}"
+            injection: "{{ inject_time }}"
+            recovery: "{{ recover_time }}"
+          mechanism: "ReplicaSet detected missing pod and created a replacement"
+
+    - name: Write report JSON
+      ansible.builtin.copy:
+        content: "{{ report | to_nice_json }}"
+        dest: "{{ reports_dir }}/pod_kill.json"
+        mode: "0644"
+
+    - name: Print summary
+      ansible.builtin.debug:
+        msg: >-
+          POD KILL: {{ report.result | upper }}
+          — Killed {{ target_pod }}, ReplicaSet replaced it.
+          Replicas ready: {{ report.ready_replicas }}.
+          Report saved to {{ reports_dir }}/pod_kill.json

@@ -1,0 +1,45 @@
+---
+- name: Get running shop-api pods
+  kubernetes.core.k8s_info:
+    context: "{{ k8s_context }}"
+    kind: Pod
+    namespace: "{{ namespace }}"
+    label_selectors:
+      - "{{ app_label }}"
+    field_selectors:
+      - status.phase=Running
+  register: steady_pods
+
+- name: Count ready pods
+  ansible.builtin.set_fact:
+    ready_count: >-
+      {{ steady_pods.resources
+         | selectattr('status.conditions', 'defined')
+         | map(attribute='status.conditions')
+         | flatten(levels=1)
+         | selectattr('type', 'equalto', 'Ready')
+         | selectattr('status', 'equalto', 'True')
+         | list
+         | length }}
+
+- name: Verify minimum ready pods
+  ansible.builtin.assert:
+    that: ready_count | int >= expected_replicas
+    fail_msg: "Steady state FAILED: only {{ ready_count }} ready, expected {{ expected_replicas }}"
+    success_msg: "Steady state OK: {{ ready_count }} pods ready"
+
+- name: Verify service reachable from prober
+  kubernetes.core.k8s_exec:
+    context: "{{ k8s_context }}"
+    namespace: "{{ namespace }}"
+    pod: "{{ prober_pod }}"
+    command: curl -s --max-time 5 {{ service_url }}/
+  register: steady_curl
+
+- name: Validate HTTP response
+  ansible.builtin.assert:
+    that:
+      - steady_curl.rc == 0
+      - steady_curl.stdout | from_json | json_query('service') == 'shop-api'
+    fail_msg: "Service unreachable or bad response"
+    success_msg: "Service responding normally"

@@ -1,0 +1,57 @@
+---
+- name: Verify cluster is ready for experiments
+  hosts: local
+  gather_facts: false
+  tasks:
+    - name: Create reports directory
+      ansible.builtin.file:
+        path: "{{ reports_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Check namespace exists
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Namespace
+        name: "{{ namespace }}"
+      register: ns_check
+
+    - name: Fail if namespace missing
+      ansible.builtin.assert:
+        that: ns_check.resources | length == 1
+        fail_msg: "Namespace {{ namespace }} does not exist. Run Phase 3 first."
+
+    - name: Get shop-api pods
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Pod
+        namespace: "{{ namespace }}"
+        label_selectors:
+          - "{{ app_label }}"
+        field_selectors:
+          - status.phase=Running
+      register: app_pods
+
+    - name: Verify expected replicas are running
+      ansible.builtin.assert:
+        that: app_pods.resources | length >= expected_replicas
+        fail_msg: "Only {{ app_pods.resources | length }} pods running, expected {{ expected_replicas }}"
+
+    - name: Verify prober can reach service
+      kubernetes.core.k8s_exec:
+        context: "{{ k8s_context }}"
+        namespace: "{{ namespace }}"
+        pod: "{{ prober_pod }}"
+        command: curl -s --max-time 5 {{ service_url }}/
+      register: prober_result
+
+    - name: Check prober got valid response
+      ansible.builtin.assert:
+        that: prober_result.stdout | from_json | json_query('service') == 'shop-api'
+        fail_msg: "Prober did not get expected response from shop-api"
+
+    - name: Print cluster status
+      ansible.builtin.debug:
+        msg: >-
+          Cluster ready: {{ app_pods.resources | length }} shop-api pods running,
+          prober can reach service. Experiments can proceed.
