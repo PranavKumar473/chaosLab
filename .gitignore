@@ -3,5 +3,7 @@ __pycache__/
 *.pyc
 reports/*.json
 reports/*.html
+!reports/scorecard.html
+!reports/scorecard.md
 .DS_Store
 *.env

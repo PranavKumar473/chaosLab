@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ChaosLab — Resilience Scorecard</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f14;
+      --surface: #121821;
+      --surface-elevated: #18212d;
+      --border: #334155;
+      --border-subtle: #243041;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --grade-a-bg: #052e16;
+      --grade-a-fg: #4ade80;
+      --grade-a-border: #22c55e;
+      --grade-b-bg: #1a2e05;
+      --grade-b-fg: #a3e635;
+      --grade-b-border: #84cc16;
+      --grade-c-bg: #451a03;
+      --grade-c-fg: #fbbf24;
+      --grade-c-border: #f59e0b;
+      --grade-d-bg: #450a0a;
+      --grade-d-fg: #f87171;
+      --grade-d-border: #ef4444;
+      --neutral-bg: #1e293b;
+      --neutral-fg: #cbd5e1;
+      --neutral-border: #64748b;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 2.5rem 1.25rem 3rem;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 1rem;
+      padding-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 2rem;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin: 0 0 0.35rem;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(1.5rem, 3vw, 2.05rem);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .subtitle {
+      margin: 0.25rem 0 0;
+      font-size: 0.98rem;
+      color: var(--text-muted);
+    }
+
+    .timestamp {
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 0.4rem 0.75rem;
+      border-radius: 6px;
+    }
+
+    /* Hero Score Block */
+    .hero {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      align-items: center;
+      gap: 1.5rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 2rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .hero-score-row {
+      display: flex;
+      align-items: baseline;
+      gap: 0.5rem;
+    }
+
+    .score-value {
+      font-family: var(--font-mono);
+      font-size: clamp(3rem, 7vw, 4.25rem);
+      font-weight: 700;
+      line-height: 1;
+      letter-spacing: -0.04em;
+      color: var(--text);
+    }
+
+    .score-denom {
+      font-family: var(--font-mono);
+      font-size: 1.35rem;
+      color: var(--text-muted);
+    }
+
+    .hero-label {
+      margin: 0.65rem 0 0.25rem;
+      font-size: 1.15rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .hero-meta {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+
+    .grade-badge {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-width: 96px;
+      min-height: 96px;
+      padding: 0.75rem 1.25rem;
+      border-radius: 10px;
+      border: 2px solid;
+      font-family: var(--font-mono);
+    }
+
+    .grade-badge .grade-tag {
+      font-size: 0.7rem;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      opacity: 0.9;
+    }
+
+    .grade-badge .grade-letter {
+      font-size: 2.75rem;
+      font-weight: 700;
+      line-height: 1.05;
+    }
+
+    .grade-A { background: var(--grade-a-bg); color: var(--grade-a-fg); border-color: var(--grade-a-border); }
+    .grade-B { background: var(--grade-b-bg); color: var(--grade-b-fg); border-color: var(--grade-b-border); }
+    .grade-C { background: var(--grade-c-bg); color: var(--grade-c-fg); border-color: var(--grade-c-border); }
+    .grade-D { background: var(--grade-d-bg); color: var(--grade-d-fg); border-color: var(--grade-d-border); }
+
+    /* KPI Row */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1rem;
+      margin-bottom: 2.25rem;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.15rem 1.25rem;
+    }
+
+    .kpi-title {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      margin: 0 0 0.5rem;
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 1.45rem;
+      font-weight: 700;
+      color: var(--text);
+      margin: 0;
+    }
+
+    .kpi-sub {
+      margin: 0.35rem 0 0;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+    }
+
+    /* Sections */
+    .section {
+      margin-bottom: 2.25rem;
+    }
+
+    .section-title {
+      font-size: 1.05rem;
+      font-weight: 600;
+      margin: 0 0 0.85rem;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .section-title::before {
+      content: "";
+      display: inline-block;
+      width: 3px;
+      height: 1.05rem;
+      background: var(--accent);
+      border-radius: 2px;
+    }
+
+    /* Responsive Tables (container queries + accessible region) */
+    .table-wrapper {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+      max-inline-size: 100%;
+      container-type: inline-size;
+    }
+
+    .table-wrapper:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.9rem;
+    }
+
+    thead th {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 1;
+      background: var(--surface-elevated);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      text-align: left;
+      padding: 0.85rem 1rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    tbody th,
+    tbody td {
+      padding: 0.9rem 1rem;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+      text-align: left;
+    }
+
+    tbody th {
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    tbody tr:last-child th,
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    .category-tag {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--accent);
+      white-space: nowrap;
+    }
+
+    .detail-sub {
+      display: block;
+      margin-top: 0.2rem;
+      font-size: 0.8rem;
+      font-weight: 400;
+      color: var(--text-muted);
+    }
+
+    .metric-cell {
+      font-family: var(--font-mono);
+      font-size: 0.83rem;
+      color: var(--text);
+    }
+
+    .weight-cell {
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    /* Status Pills */
+    .pill {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      padding: 0.22rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid;
+      white-space: nowrap;
+    }
+
+    .pill-pass {
+      background: var(--grade-a-bg);
+      color: var(--grade-a-fg);
+      border-color: var(--grade-a-border);
+    }
+
+    .pill-fail {
+      background: var(--grade-d-bg);
+      color: var(--grade-d-fg);
+      border-color: var(--grade-d-border);
+    }
+
+    .pill-not-run {
+      background: var(--neutral-bg);
+      color: var(--neutral-fg);
+      border-color: var(--neutral-border);
+    }
+
+    /* Container-query stacked table layout for narrow viewports */
+    .results-table {
+      --label-1: "Category";
+      --label-2: "Check";
+      --label-3: "Status";
+      --label-4: "Weight";
+      --label-5: "Metric";
+    }
+
+    .mech-table {
+      --label-1: "Fault";
+      --label-2: "Kubernetes Mechanism";
+      --label-3: "What It Demonstrates";
+    }
+
+    @container (width < 600px) {
+      table, thead, tbody, tr, th, td {
+        display: block;
+      }
+
+      thead {
+        display: none;
+      }
+
+      tbody tr {
+        padding: 0.85rem 1rem;
+        border-bottom: 1px solid var(--border);
+      }
+
+      tbody tr:last-child {
+        border-bottom: none;
+      }
+
+      tbody th,
+      tbody td {
+        padding: 0.3rem 0;
+        border-bottom: none;
+      }
+
+      .results-table tbody td:nth-child(1)::before {
+        content: var(--label-1) ": ";
+        font-family: var(--font-mono);
+        font-size: 0.74rem;
+        color: var(--text-muted);
+      }
+
+      .results-table tbody td:nth-child(3)::before {
+        content: var(--label-3) ": ";
+        font-family: var(--font-mono);
+        font-size: 0.74rem;
+        color: var(--text-muted);
+      }
+
+      .results-table tbody td:nth-child(4)::before {
+        content: var(--label-4) ": ";
+        font-family: var(--font-mono);
+        font-size: 0.74rem;
+        color: var(--text-muted);
+      }
+
+      .results-table tbody td:nth-child(5)::before {
+        content: var(--label-5) ": ";
+        font-family: var(--font-mono);
+        font-size: 0.74rem;
+        color: var(--text-muted);
+      }
+
+      .mech-table tbody td:nth-child(2)::before {
+        content: var(--label-2) ": ";
+        font-family: var(--font-mono);
+        font-size: 0.74rem;
+        color: var(--text-muted);
+      }
+
+      .mech-table tbody td:nth-child(3)::before {
+        content: var(--label-3) ": ";
+        font-family: var(--font-mono);
+        font-size: 0.74rem;
+        color: var(--text-muted);
+      }
+    }
+
+    /* Footer */
+    .footer {
+      margin-top: 2.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      text-align: center;
+    }
+
+    @media (max-width: 780px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 600px) {
+      .container {
+        padding: 1.5rem 1rem 2rem;
+      }
+      .hero {
+        grid-template-columns: 1fr;
+        padding: 1.5rem;
+      }
+      .kpi-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (forced-colors: active) {
+      .hero, .kpi-card, .table-wrapper, .timestamp, .grade-badge, .pill {
+        border: 1px solid CanvasText;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <div>
+        <p class="eyebrow">ChaosLab · Kubernetes Self-Healing Verification</p>
+        <h1>Kubernetes Fault Injection Laboratory</h1>
+        <p class="subtitle">Resilience Scorecard</p>
+      </div>
+      <div class="timestamp">Generated {{ generated_at }}</div>
+    </header>
+
+    <section class="hero" aria-label="Overall resilience score">
+      <div>
+        <div class="hero-score-row">
+          <span class="score-value">{{ score }}</span>
+          <span class="score-denom">/ {{ total_possible }}</span>
+        </div>
+        <p class="hero-label">{{ grade_label }}</p>
+        <p class="hero-meta">
+          {{ '%.0f'|format(percentage) if percentage == percentage|int else '%.1f'|format(percentage) }}% of attempted checks
+          ({{ score }} / {{ attempted_weight }} attempted pts) · {{ passed_count }}/{{ attempted_count }} passed
+        </p>
+      </div>
+      <div class="grade-badge grade-{{ grade }}" aria-label="Grade {{ grade }}">
+        <span class="grade-tag">Grade</span>
+        <span class="grade-letter">{{ grade }}</span>
+      </div>
+    </section>
+
+    <section class="kpi-grid" aria-label="Key resilience metrics">
+      <article class="kpi-card">
+        <p class="kpi-title">Checks Passed</p>
+        <p class="kpi-value">{{ passed_count }} / {{ attempted_count }}</p>
+        <p class="kpi-sub">{{ total_checks - attempted_count }} not run</p>
+      </article>
+
+      <article class="kpi-card">
+        <p class="kpi-title">Fastest Recovery</p>
+        {% if fastest_recovery %}
+        <p class="kpi-value">{{ '%.1f'|format(fastest_recovery.seconds) }}s</p>
+        <p class="kpi-sub">{{ fastest_recovery.experiment }}</p>
+        {% else %}
+        <p class="kpi-value">N/A</p>
+        <p class="kpi-sub">No timing data</p>
+        {% endif %}
+      </article>
+
+      <article class="kpi-card">
+        <p class="kpi-title">Slowest Recovery</p>
+        {% if slowest_recovery %}
+        <p class="kpi-value">{{ '%.1f'|format(slowest_recovery.seconds) }}s</p>
+        <p class="kpi-sub">{{ slowest_recovery.experiment }}</p>
+        {% else %}
+        <p class="kpi-value">N/A</p>
+        <p class="kpi-sub">No timing data</p>
+        {% endif %}
+      </article>
+
+      <article class="kpi-card">
+        <p class="kpi-title">Requests Under Load</p>
+        {% if load_total_requests is not none %}
+        <p class="kpi-value">{{ '{:,}'.format(load_total_requests) }}</p>
+        <p class="kpi-sub">
+          {{ load_failures if load_failures is not none else '?' }} failures{% if load_rps is not none %} · {{ '%.1f'|format(load_rps) }} req/s{% endif %}
+        </p>
+        {% else %}
+        <p class="kpi-value">N/A</p>
+        <p class="kpi-sub">CPU load not run</p>
+        {% endif %}
+      </article>
+    </section>
+
+    <section class="section">
+      <h2 id="results-heading" class="section-title">Experiment Check Results</h2>
+      <div tabindex="0" role="region" aria-labelledby="results-heading" class="table-wrapper">
+        <table class="results-table">
+          <thead>
+            <tr>
+              <th scope="col">Category</th>
+              <th scope="col">Check</th>
+              <th scope="col">Status</th>
+              <th scope="col">Weight</th>
+              <th scope="col">Metric</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for c in checks %}
+            <tr>
+              <td><span class="category-tag">{{ c.category }}</span></td>
+              <th scope="row">
+                {{ c.label }}
+                <span class="detail-sub">{{ c.detail }}</span>
+              </th>
+              <td>
+                {% if c.status == 'PASS' %}
+                <span class="pill pill-pass">PASS</span>
+                {% elif c.status == 'FAIL' %}
+                <span class="pill pill-fail">FAIL</span>
+                {% else %}
+                <span class="pill pill-not-run">NOT RUN</span>
+                {% endif %}
+              </td>
+              <td class="weight-cell">{{ c.earned }} / {{ c.weight }}</td>
+              <td class="metric-cell">{{ c.metric }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2 id="mechanisms-heading" class="section-title">Fault to Recovery Mechanism Reference</h2>
+      <div tabindex="0" role="region" aria-labelledby="mechanisms-heading" class="table-wrapper">
+        <table class="mech-table">
+          <thead>
+            <tr>
+              <th scope="col">Fault</th>
+              <th scope="col">Kubernetes Mechanism</th>
+              <th scope="col">What It Demonstrates</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for m in mechanisms %}
+            <tr>
+              <th scope="row">{{ m.fault }}</th>
+              <td class="metric-cell">{{ m.mechanism }}</td>
+              <td>{{ m.demonstrates }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="footer">
+      Generated from live experiment data · {{ experiments_loaded }} experiments · chaoslab
+    </footer>
+  </main>
+</body>
+</html>

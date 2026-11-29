@@ -1,0 +1,33 @@
+# Resilience Scorecard
+
+_Generated: {{ generated_at }}_
+
+**Score: {{ score }}/{{ total_possible }} ({{ '%.0f'|format(percentage) if percentage == percentage|int else '%.1f'|format(percentage) }}%) — Grade {{ grade }} ({{ grade_label }})**
+
+## Key Metrics
+
+- **Checks Passed:** {{ passed_count }}/{{ attempted_count }} ({{ total_checks - attempted_count }} not run)
+- **Fastest Recovery:** {% if fastest_recovery %}`{{ '%.1f'|format(fastest_recovery.seconds) }}s` ({{ fastest_recovery.experiment }}){% else %}N/A{% endif %}
+- **Slowest Recovery:** {% if slowest_recovery %}`{{ '%.1f'|format(slowest_recovery.seconds) }}s` ({{ slowest_recovery.experiment }}){% else %}N/A{% endif %}
+- **Requests Served Under Load:** {% if load_total_requests is not none %}`{{ '{:,}'.format(load_total_requests) }}` ({{ load_failures if load_failures is not none else '?' }} failures{% if load_rps is not none %}, {{ '%.1f'|format(load_rps) }} req/s{% endif %}){% else %}N/A{% endif %}
+
+## Experiment Results
+
+| Check | Category | Status | Weight | Metric |
+| :--- | :--- | :--- | :---: | :--- |
+{% for c in checks -%}
+| {{ c.label }} | {{ c.category }} | **{{ c.status }}** | {{ c.earned }}/{{ c.weight }} | `{{ c.metric }}` |
+{% endfor %}
+
+## Fault → Mechanism Reference
+
+| Fault | Kubernetes Mechanism | What It Demonstrates |
+| :--- | :--- | :--- |
+{% for m in mechanisms -%}
+| {{ m.fault }} | `{{ m.mechanism }}` | {{ m.demonstrates }} |
+{% endfor %}
+
+---
+
+*Generated from live experiment data · {{ experiments_loaded }} experiments · chaoslab*
+
