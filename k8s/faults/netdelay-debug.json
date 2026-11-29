@@ -1,0 +1,13 @@
+{
+  "env": [
+    {"name": "FAULT", "value": "net-delay"},
+    {"name": "DELAY_MS", "value": "1500"},
+    {"name": "DURATION", "value": "10"},
+    {"name": "IFACE", "value": "eth0"}
+  ],
+  "securityContext": {
+    "runAsUser": 0,
+    "runAsNonRoot": false,
+    "capabilities": {"add": ["NET_ADMIN", "NET_RAW"]}
+  }
+}

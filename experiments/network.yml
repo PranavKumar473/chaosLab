@@ -1,0 +1,302 @@
+---
+- name: "Experiment: Network Partition & Latency Injection"
+  hosts: local
+  gather_facts: false
+  vars:
+    experiment_name: network
+
+  tasks:
+    - name: Run network partition and latency experiment
+      block:
+        # =====================================================================
+        # Part A — Network partition via NetworkPolicy
+        # =====================================================================
+        - name: Delete any leftover deny-shop-ingress NetworkPolicy
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            api_version: networking.k8s.io/v1
+            kind: NetworkPolicy
+            namespace: "{{ namespace }}"
+            name: deny-shop-ingress
+            wait: true
+
+        - name: Verify steady state before network partition
+          ansible.builtin.include_role:
+            name: steady_state
+
+        - name: Record partition start time
+          ansible.builtin.set_fact:
+            t0: "{{ now().timestamp() }}"
+
+        - name: "INJECT (Part A): Apply deny-shop-ingress NetworkPolicy"
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: present
+            src: "{{ manifests_dir }}/faults/netpol-deny.yaml"
+
+        - name: Poll from prober until traffic is blocked
+          kubernetes.core.k8s_exec:
+            context: "{{ k8s_context }}"
+            namespace: "{{ namespace }}"
+            pod: "{{ prober_pod }}"
+            command: "curl -s -o /dev/null --max-time 2 -w '%{http_code}' {{ service_url }}/"
+          register: probe_blocked
+          failed_when: false
+          until: probe_blocked.rc != 0
+          retries: 15
+          delay: 1
+
+        - name: Record block detection time
+          ansible.builtin.set_fact:
+            t_detected: "{{ now().timestamp() }}"
+
+        - name: Hold outage for 20 seconds
+          ansible.builtin.pause:
+            seconds: 20
+
+        - name: Confirm traffic is still blocked
+          kubernetes.core.k8s_exec:
+            context: "{{ k8s_context }}"
+            namespace: "{{ namespace }}"
+            pod: "{{ prober_pod }}"
+            command: "curl -s -o /dev/null --max-time 2 -w '%{http_code}' {{ service_url }}/"
+          register: probe_still_blocked
+          failed_when: false
+
+        - name: Assert traffic remained blocked during hold window
+          ansible.builtin.assert:
+            that: probe_still_blocked.rc != 0
+            fail_msg: "Traffic was not blocked during outage hold window (rc={{ probe_still_blocked.rc }}, code={{ probe_still_blocked.stdout }})"
+
+        - name: Record heal start time
+          ansible.builtin.set_fact:
+            t_heal: "{{ now().timestamp() }}"
+
+        - name: Remove deny-shop-ingress NetworkPolicy
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            api_version: networking.k8s.io/v1
+            kind: NetworkPolicy
+            namespace: "{{ namespace }}"
+            name: deny-shop-ingress
+
+        - name: Poll from prober until traffic is restored
+          kubernetes.core.k8s_exec:
+            context: "{{ k8s_context }}"
+            namespace: "{{ namespace }}"
+            pod: "{{ prober_pod }}"
+            command: "curl -s -o /dev/null --max-time 2 -w '%{http_code}' {{ service_url }}/"
+          register: probe_restored
+          failed_when: false
+          until: probe_restored.rc == 0 and (probe_restored.stdout | trim) == '200'
+          retries: 30
+          delay: 1
+
+        - name: Record restore time and partition durations
+          ansible.builtin.set_fact:
+            t_restored: "{{ now().timestamp() }}"
+
+        - name: Compute partition durations
+          ansible.builtin.set_fact:
+            time_to_block_s: "{{ ((t_detected | float) - (t0 | float)) | round(1) }}"
+            time_to_restore_s: "{{ ((t_restored | float) - (t_heal | float)) | round(1) }}"
+
+        - name: Verify steady state restored after partition
+          ansible.builtin.include_role:
+            name: steady_state
+
+        # =====================================================================
+        # Part B — Latency injection (tc netem via ephemeral debug container)
+        # =====================================================================
+        - name: Get running shop-api pods
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Pod
+            namespace: "{{ namespace }}"
+            label_selectors:
+              - "{{ app_label }}"
+            field_selectors:
+              - status.phase=Running
+          register: net_pods
+
+        - name: Pick first shop-api pod as latency target
+          ansible.builtin.set_fact:
+            target_pod: "{{ net_pods.resources[0].metadata.name }}"
+            target_ip: "{{ net_pods.resources[0].status.podIP }}"
+            target_restarts_before: "{{ net_pods.resources[0] | json_query('status.containerStatuses[0].restartCount') | default(0, true) | int }}"
+            debug_name: "netdelay-{{ now().timestamp() | int }}"
+
+        - name: Record latency injection time
+          ansible.builtin.set_fact:
+            t_inject: "{{ now().timestamp() }}"
+
+        - name: "INJECT (Part B): Launch ephemeral net-delay debug container on {{ target_pod }}"
+          ansible.builtin.command: >-
+            kubectl --context {{ k8s_context }} -n {{ namespace }} debug {{ target_pod }}
+            --image={{ fault_image }}
+            --profile=netadmin
+            --custom={{ manifests_dir }}/faults/netdelay-debug.json
+            -c {{ debug_name }}
+
+        - name: Wait for target pod to be removed from Service endpoints
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Endpoints
+            namespace: "{{ namespace }}"
+            name: shop-api
+          register: ep_removed
+          until: >-
+            target_ip not in (ep_removed | json_query('resources[0].subsets[].addresses[].ip') | default([], true) | flatten)
+          retries: 20
+          delay: 1
+
+        - name: Record endpoint removal time
+          ansible.builtin.set_fact:
+            t_removed: "{{ now().timestamp() }}"
+
+        - name: Measure latency directly to target pod from prober
+          kubernetes.core.k8s_exec:
+            context: "{{ k8s_context }}"
+            namespace: "{{ namespace }}"
+            pod: "{{ prober_pod }}"
+            command: "curl -s -o /dev/null --max-time 5 -w '%{time_total}' http://{{ target_ip }}:5000/healthz"
+          register: latency_probe
+          failed_when: false
+
+        - name: Record observed latency
+          ansible.builtin.set_fact:
+            observed_latency_s: "{{ (latency_probe.stdout | trim | float) | round(3) }}"
+
+        - name: Wait for target pod to rejoin Service endpoints
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Endpoints
+            namespace: "{{ namespace }}"
+            name: shop-api
+          register: ep_back
+          until: >-
+            target_ip in (ep_back | json_query('resources[0].subsets[].addresses[].ip') | default([], true) | flatten)
+          retries: 40
+          delay: 1
+
+        - name: Record endpoint rejoin time
+          ansible.builtin.set_fact:
+            t_back: "{{ now().timestamp() }}"
+
+        - name: Read ephemeral debug container logs
+          ansible.builtin.command: >-
+            kubectl --context {{ k8s_context }} -n {{ namespace }} logs {{ target_pod }} -c {{ debug_name }}
+          register: debug_logs
+          changed_when: false
+
+        - name: Assert netem qdisc was restored cleanly
+          ansible.builtin.assert:
+            that: "'restored' in debug_logs.stdout"
+            fail_msg: "Expected 'restored' in debug container logs, got: {{ debug_logs.stdout }}"
+
+        - name: Check target pod restart count after latency test
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Pod
+            namespace: "{{ namespace }}"
+            name: "{{ target_pod }}"
+          register: target_pod_after
+
+        - name: Record latency metrics and durations
+          ansible.builtin.set_fact:
+            target_restarts_after: "{{ target_pod_after.resources[0] | json_query('status.containerStatuses[0].restartCount') | default(0, true) | int }}"
+            time_to_remove_from_endpoints_s: "{{ ((t_removed | float) - (t_inject | float)) | round(1) }}"
+            time_back_in_endpoints_s: "{{ ((t_back | float) - (t_inject | float)) | round(1) }}"
+
+        - name: Verify steady state after latency test
+          ansible.builtin.include_role:
+            name: steady_state
+
+        - name: Build network report
+          ansible.builtin.set_fact:
+            report:
+              experiment: "{{ experiment_name }}"
+              result: passed
+              partition:
+                time_to_block_s: "{{ time_to_block_s | float }}"
+                outage_held_s: 20
+                time_to_restore_s: "{{ time_to_restore_s | float }}"
+                mechanism: "Calico enforces deny-all ingress; removing the policy restores traffic with no pod restarts"
+              latency:
+                target_pod: "{{ target_pod }}"
+                injected_delay_ms: 1500
+                observed_latency_s: "{{ observed_latency_s | float }}"
+                time_to_remove_from_endpoints_s: "{{ time_to_remove_from_endpoints_s | float }}"
+                time_back_in_endpoints_s: "{{ time_back_in_endpoints_s | float }}"
+                restarts_before: "{{ target_restarts_before | int }}"
+                restarts_after: "{{ target_restarts_after | int }}"
+                mechanism: "readiness probe timeout removed the slow pod from Service endpoints; traffic served by healthy replicas; auto-rejoined after the fault cleared"
+
+        - name: Write network report JSON
+          ansible.builtin.copy:
+            content: "{{ report | to_nice_json }}"
+            dest: "{{ reports_dir }}/network.json"
+            mode: "0644"
+
+        - name: Print network summary
+          ansible.builtin.debug:
+            msg:
+              - "NETWORK PARTITION: PASSED — blocked within {{ time_to_block_s }}s, held 20s, restored in {{ time_to_restore_s }}s after policy removed"
+              - "NETWORK LATENCY: PASSED — +1500ms on {{ target_pod }} (observed {{ observed_latency_s }}s), removed from endpoints in {{ time_to_remove_from_endpoints_s }}s, rejoined at {{ time_back_in_endpoints_s }}s, restarts {{ target_restarts_before }}→{{ target_restarts_after }}"
+
+      rescue:
+        - name: Write failed network report JSON
+          ansible.builtin.copy:
+            content: >-
+              {{ {'experiment': experiment_name, 'result': 'failed', 'error': ansible_failed_result.msg | default('unknown')} | to_nice_json }}
+            dest: "{{ reports_dir }}/network.json"
+            mode: "0644"
+
+        - name: Fail network experiment
+          ansible.builtin.fail:
+            msg: "Network experiment failed: {{ ansible_failed_result.msg | default('unknown') }}"
+
+      always:
+        - name: Ensure deny-shop-ingress NetworkPolicy is removed
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            api_version: networking.k8s.io/v1
+            kind: NetworkPolicy
+            namespace: "{{ namespace }}"
+            name: deny-shop-ingress
+
+        - name: Delete target pod to remove ephemeral container and guarantee clean netem state
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            kind: Pod
+            namespace: "{{ namespace }}"
+            name: "{{ target_pod }}"
+          when: target_pod is defined
+
+        - name: Wait for shop-api Deployment to have expected ready replicas
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Deployment
+            namespace: "{{ namespace }}"
+            name: shop-api
+          register: cleanup_deploy
+          until: >-
+            (cleanup_deploy.resources[0] | json_query('status.readyReplicas') | default(0, true) | int) >= (expected_replicas | int)
+          retries: 24
+          delay: 5
+
+        - name: Wait for deleted target pod to finish terminating
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Pod
+            namespace: "{{ namespace }}"
+            name: "{{ target_pod }}"
+          register: cleanup_pod
+          until: cleanup_pod.resources | length == 0
+          retries: 15
+          delay: 5
+          when: target_pod is defined

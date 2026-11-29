@@ -4,5 +4,8 @@ prober_pod: prober
 service_url: "http://shop-api.chaoslab.svc.cluster.local:5000"
 expected_replicas: 3
 k8s_context: minikube
+project_root: "{{ inventory_dir }}"
+manifests_dir: "{{ inventory_dir }}/k8s"
 reports_dir: "{{ inventory_dir }}/reports"
+fault_image: pranav0708/fault-agent:1.0
 recovery_timeout: 120

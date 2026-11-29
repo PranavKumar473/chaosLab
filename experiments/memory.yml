@@ -1,0 +1,167 @@
+---
+- name: "Experiment: Memory Stress & OOMKill Containment"
+  hosts: local
+  gather_facts: false
+  vars:
+    experiment_name: memory
+
+  tasks:
+    - name: Verify steady state before experiment
+      ansible.builtin.include_role:
+        name: steady_state
+
+    - name: Get shop-api pods before fault
+      kubernetes.core.k8s_info:
+        context: "{{ k8s_context }}"
+        kind: Pod
+        namespace: "{{ namespace }}"
+        label_selectors:
+          - "{{ app_label }}"
+      register: app_pods_before
+
+    - name: Sum shop-api container restarts before fault
+      ansible.builtin.set_fact:
+        app_restarts_before: >-
+          {{ app_pods_before
+             | json_query('resources[].status.containerStatuses[0].restartCount')
+             | default([], true)
+             | map('int')
+             | sum }}
+
+    - name: Run memory stress experiment
+      block:
+        - name: Record injection start time
+          ansible.builtin.set_fact:
+            t0: "{{ now().timestamp() }}"
+
+        - name: "INJECT: Apply memory-hog Deployment"
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: present
+            src: "{{ manifests_dir }}/faults/memory-hog.yaml"
+
+        - name: Wait for memory-hog container to be OOMKilled
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Pod
+            namespace: "{{ namespace }}"
+            label_selectors:
+              - "role=memory-hog"
+          register: hog_oom
+          until: >-
+            hog_oom.resources | length > 0 and
+            (hog_oom.resources[0]
+             | json_query('status.containerStatuses[0].lastState.terminated.reason')
+             | default('', true)) == 'OOMKilled'
+          retries: 24
+          delay: 5
+
+        - name: Record OOM time and metadata
+          ansible.builtin.set_fact:
+            t_oom: "{{ now().timestamp() }}"
+            hog_pod: "{{ hog_oom.resources[0].metadata.name }}"
+            oom_reason: "{{ hog_oom.resources[0] | json_query('status.containerStatuses[0].lastState.terminated.reason') }}"
+            exit_code: "{{ hog_oom.resources[0] | json_query('status.containerStatuses[0].lastState.terminated.exitCode') | int }}"
+
+        - name: Assert OOMKill exit code is 137
+          ansible.builtin.assert:
+            that: exit_code | int == 137
+            fail_msg: "Expected exit code 137 for OOMKilled, got {{ exit_code }}"
+
+        - name: Wait for memory-hog restart count >= 2
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Pod
+            namespace: "{{ namespace }}"
+            name: "{{ hog_pod }}"
+          register: hog_restarts
+          until: >-
+            hog_restarts.resources | length > 0 and
+            (hog_restarts.resources[0]
+             | json_query('status.containerStatuses[0].restartCount')
+             | default(0, true)
+             | int) >= 2
+          retries: 24
+          delay: 5
+
+        - name: Record restart count and waiting state
+          ansible.builtin.set_fact:
+            hog_restart_count: "{{ hog_restarts.resources[0] | json_query('status.containerStatuses[0].restartCount') | int }}"
+            hog_state: "{{ hog_restarts.resources[0] | json_query('status.containerStatuses[0].state.waiting.reason') | default('', true) }}"
+            time_to_first_oom_s: "{{ ((t_oom | float) - (t0 | float)) | round(1) }}"
+
+        - name: Verify shop-api stays healthy while memory-hog crash-loops
+          ansible.builtin.include_role:
+            name: steady_state
+
+        - name: Get shop-api pods after fault
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Pod
+            namespace: "{{ namespace }}"
+            label_selectors:
+              - "{{ app_label }}"
+          register: app_pods_after
+
+        - name: Sum shop-api container restarts after fault
+          ansible.builtin.set_fact:
+            app_restarts_after: >-
+              {{ app_pods_after
+                 | json_query('resources[].status.containerStatuses[0].restartCount')
+                 | default([], true)
+                 | map('int')
+                 | sum }}
+
+        - name: Assert blast radius contained (shop-api restarts unchanged)
+          ansible.builtin.assert:
+            that: app_restarts_after | int == app_restarts_before | int
+            fail_msg: "shop-api restarts changed during memory-hog fault: {{ app_restarts_before }} -> {{ app_restarts_after }}"
+
+        - name: Build memory experiment report
+          ansible.builtin.set_fact:
+            report:
+              experiment: "{{ experiment_name }}"
+              result: passed
+              hog_pod: "{{ hog_pod }}"
+              memory_limit: "128Mi"
+              oom_reason: "{{ oom_reason }}"
+              exit_code: "{{ exit_code | int }}"
+              time_to_first_oom_s: "{{ time_to_first_oom_s | float }}"
+              hog_restart_count: "{{ hog_restart_count | int }}"
+              hog_state: "{{ hog_state }}"
+              app_restarts_before: "{{ app_restarts_before | int }}"
+              app_restarts_after: "{{ app_restarts_after | int }}"
+              app_affected: false
+              mechanism: "cgroup memory limit → kernel OOM killer → kubelet restart with CrashLoopBackOff backoff; other pods untouched"
+
+        - name: Write memory report JSON
+          ansible.builtin.copy:
+            content: "{{ report | to_nice_json }}"
+            dest: "{{ reports_dir }}/memory.json"
+            mode: "0644"
+
+        - name: Print memory summary
+          ansible.builtin.debug:
+            msg: >-
+              MEMORY: PASSED — {{ hog_pod }} OOMKilled (exit {{ exit_code }}) after {{ time_to_first_oom_s }}s,
+              restarted {{ hog_restart_count }} times; shop-api restarts unchanged ({{ app_restarts_before }}→{{ app_restarts_after }})
+
+      rescue:
+        - name: Write failed memory report JSON
+          ansible.builtin.copy:
+            content: >-
+              {{ {'experiment': experiment_name, 'result': 'failed', 'error': ansible_failed_result.msg | default('unknown')} | to_nice_json }}
+            dest: "{{ reports_dir }}/memory.json"
+            mode: "0644"
+
+        - name: Fail memory experiment
+          ansible.builtin.fail:
+            msg: "Memory experiment failed: {{ ansible_failed_result.msg | default('unknown') }}"
+
+      always:
+        - name: Clean up memory-hog Deployment
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            src: "{{ manifests_dir }}/faults/memory-hog.yaml"
+            wait: true

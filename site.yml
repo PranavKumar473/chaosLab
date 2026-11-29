@@ -1,0 +1,7 @@
+---
+- import_playbook: setup.yml
+- import_playbook: experiments/pod_kill.yml
+- import_playbook: experiments/crash.yml
+- import_playbook: experiments/memory.yml
+- import_playbook: experiments/cpu.yml
+- import_playbook: experiments/network.yml

@@ -1,0 +1,327 @@
+---
+- name: "Experiment: CPU Throttling & HPA Autoscaling"
+  hosts: local
+  gather_facts: false
+  vars:
+    experiment_name: cpu
+
+  tasks:
+    - name: Run CPU stress and autoscaling experiment
+      block:
+        # =====================================================================
+        # Part A — Noisy neighbour (CPU limit throttles, does not kill)
+        # =====================================================================
+        - name: Remove any leftover cpu-stress pod
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            kind: Pod
+            namespace: "{{ namespace }}"
+            name: cpu-stress
+            wait: true
+
+        - name: Verify steady state before noisy neighbour test
+          ansible.builtin.include_role:
+            name: steady_state
+
+        - name: "INJECT (Part A): Apply cpu-stress pod"
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: present
+            src: "{{ manifests_dir }}/faults/cpu-stress.yaml"
+
+        - name: Wait for cpu-stress pod to be Running
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Pod
+            namespace: "{{ namespace }}"
+            name: cpu-stress
+          register: stress_pod
+          until: >-
+            stress_pod.resources | length > 0 and
+            (stress_pod.resources[0] | json_query('status.phase') | default('', true)) == 'Running'
+          retries: 24
+          delay: 5
+
+        - name: Wait for metrics-server to report cpu-stress usage
+          ansible.builtin.command: >-
+            kubectl --context {{ k8s_context }} -n {{ namespace }} top pod cpu-stress --no-headers
+          register: top_first
+          changed_when: false
+          failed_when: false
+          until: top_first.rc == 0 and (top_first.stdout | trim | length) > 0
+          retries: 18
+          delay: 10
+
+        - name: Wait one more cycle for full load measurement
+          ansible.builtin.pause:
+            seconds: 15
+
+        - name: Read full-load CPU usage for cpu-stress
+          ansible.builtin.command: >-
+            kubectl --context {{ k8s_context }} -n {{ namespace }} top pod cpu-stress --no-headers
+          register: top_second
+          changed_when: false
+          failed_when: false
+          until: top_second.rc == 0 and (top_second.stdout | trim | length) > 0
+          retries: 6
+          delay: 5
+
+        - name: Parse cpu-stress millicores
+          ansible.builtin.set_fact:
+            cpu_millicores: "{{ (top_second.stdout.split()[1] | regex_replace('m$', '')) | int }}"
+
+        - name: Read cgroup cpu.stat for throttling proof
+          kubernetes.core.k8s_exec:
+            context: "{{ k8s_context }}"
+            namespace: "{{ namespace }}"
+            pod: cpu-stress
+            command: cat /sys/fs/cgroup/cpu.stat
+          register: cpu_stat
+          failed_when: false
+
+        - name: Parse throttling counters from cpu.stat
+          ansible.builtin.set_fact:
+            nr_throttled: "{{ ((cpu_stat.stdout | default('') | regex_search('nr_throttled\\s+(\\d+)', '\\1')) or ['0'])[0] | int }}"
+            throttled_usec: "{{ ((cpu_stat.stdout | default('') | regex_search('throttled_usec\\s+(\\d+)', '\\1')) or ['0'])[0] | int }}"
+
+        - name: Assert cpu-stress is throttled within limit tolerance (<= 600m)
+          ansible.builtin.assert:
+            that: cpu_millicores | int <= 600
+            fail_msg: "cpu-stress exceeded limit tolerance: {{ cpu_millicores }}m > 600m"
+
+        - name: Assert kernel throttling occurred (nr_throttled > 0)
+          ansible.builtin.assert:
+            that: nr_throttled | int > 0
+            fail_msg: "Expected nr_throttled > 0 in /sys/fs/cgroup/cpu.stat, got {{ nr_throttled }}"
+          when: cpu_stat.rc | default(1) == 0
+
+        - name: Verify shop-api stays healthy under noisy neighbour
+          ansible.builtin.include_role:
+            name: steady_state
+
+        - name: Check cpu-stress restart count (must be 0 — throttled, not killed)
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            kind: Pod
+            namespace: "{{ namespace }}"
+            name: cpu-stress
+          register: stress_pod_after
+
+        - name: Assert cpu-stress was not restarted
+          ansible.builtin.set_fact:
+            stress_restarts: "{{ stress_pod_after.resources[0] | json_query('status.containerStatuses[0].restartCount') | default(0, true) | int }}"
+
+        - name: Verify restartCount == 0
+          ansible.builtin.assert:
+            that: stress_restarts | int == 0
+            fail_msg: "Expected cpu-stress restartCount == 0, got {{ stress_restarts }}"
+
+        - name: Delete cpu-stress pod
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            kind: Pod
+            namespace: "{{ namespace }}"
+            name: cpu-stress
+            wait: true
+
+        # =====================================================================
+        # Part B — HPA scale-out and scale-in under HTTP load
+        # =====================================================================
+        - name: Remove any leftover cpu-load Job
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            api_version: batch/v1
+            kind: Job
+            namespace: "{{ namespace }}"
+            name: cpu-load
+            wait: true
+            delete_options:
+              propagationPolicy: Foreground
+
+        - name: Record load start time
+          ansible.builtin.set_fact:
+            t_load_start: "{{ now().timestamp() }}"
+
+        - name: "INJECT (Part B): Apply cpu-load Job"
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: present
+            src: "{{ manifests_dir }}/faults/cpu-load-job.yaml"
+
+        - name: Wait for HPA to scale shop-api above baseline replicas
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            api_version: autoscaling/v2
+            kind: HorizontalPodAutoscaler
+            namespace: "{{ namespace }}"
+            name: shop-api
+          register: hpa_scale_out
+          until: >-
+            hpa_scale_out.resources | length > 0 and
+            (hpa_scale_out.resources[0] | json_query('status.currentReplicas') | default(0, true) | int) > (expected_replicas | int)
+          retries: 30
+          delay: 5
+
+        - name: Record scale-out time and metrics
+          ansible.builtin.set_fact:
+            t_scaled_out: "{{ now().timestamp() }}"
+            replicas_at_scale_out: "{{ hpa_scale_out.resources[0] | json_query('status.currentReplicas') | int }}"
+            cpu_util_at_scale_out: "{{ hpa_scale_out.resources[0] | json_query('status.currentMetrics[0].resource.current.averageUtilization') | default(0, true) | int }}"
+
+        - name: Wait for cpu-load Job to complete
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            api_version: batch/v1
+            kind: Job
+            namespace: "{{ namespace }}"
+            name: cpu-load
+          register: job_status
+          until: >-
+            job_status.resources | length > 0 and
+            ((job_status.resources[0] | json_query('status.succeeded') | default(0, true) | int) >= 1 or
+             (job_status.resources[0] | json_query('status.failed') | default(0, true) | int) >= 1)
+          retries: 30
+          delay: 10
+
+        - name: Read HPA status right after Job finishes
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            api_version: autoscaling/v2
+            kind: HorizontalPodAutoscaler
+            namespace: "{{ namespace }}"
+            name: shop-api
+          register: hpa_post_job
+
+        - name: Compute peak replicas and CPU utilization
+          ansible.builtin.set_fact:
+            peak_replicas: >-
+              {{ [replicas_at_scale_out | int,
+                  hpa_post_job.resources[0] | json_query('status.currentReplicas') | default(0, true) | int] | max }}
+            peak_cpu_utilization_pct: >-
+              {{ [cpu_util_at_scale_out | int,
+                  hpa_post_job.resources[0] | json_query('status.currentMetrics[0].resource.current.averageUtilization') | default(0, true) | int] | max }}
+
+        - name: Fetch loader summary from job logs
+          ansible.builtin.command: >-
+            kubectl --context {{ k8s_context }} -n {{ namespace }} logs job/cpu-load --tail=3
+          register: loader_logs
+          changed_when: false
+
+        - name: Store loader summary line verbatim
+          ansible.builtin.set_fact:
+            load_summary: "{{ (loader_logs.stdout_lines | select('search', 'summary') | list | last) | default(loader_logs.stdout_lines | last | default(''), true) }}"
+
+        - name: Delete cpu-load Job
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            api_version: batch/v1
+            kind: Job
+            namespace: "{{ namespace }}"
+            name: cpu-load
+            wait: true
+            delete_options:
+              propagationPolicy: Foreground
+
+        - name: Record load end time
+          ansible.builtin.set_fact:
+            t_load_end: "{{ now().timestamp() }}"
+
+        - name: Wait for HPA to scale back in to baseline replicas
+          kubernetes.core.k8s_info:
+            context: "{{ k8s_context }}"
+            api_version: autoscaling/v2
+            kind: HorizontalPodAutoscaler
+            namespace: "{{ namespace }}"
+            name: shop-api
+          register: hpa_scale_in
+          until: >-
+            hpa_scale_in.resources | length > 0 and
+            (hpa_scale_in.resources[0] | json_query('status.currentReplicas') | default(0, true) | int) == (expected_replicas | int)
+          retries: 40
+          delay: 5
+
+        - name: Record scale-in time and durations
+          ansible.builtin.set_fact:
+            t_scaled_in: "{{ now().timestamp() }}"
+
+        - name: Compute scaling durations
+          ansible.builtin.set_fact:
+            time_to_scale_out_s: "{{ ((t_scaled_out | float) - (t_load_start | float)) | round(1) }}"
+            time_to_scale_in_s: "{{ ((t_scaled_in | float) - (t_load_end | float)) | round(1) }}"
+
+        - name: Verify steady state restored after scale-in
+          ansible.builtin.include_role:
+            name: steady_state
+
+        - name: Build CPU report
+          ansible.builtin.set_fact:
+            report:
+              experiment: "{{ experiment_name }}"
+              result: passed
+              noisy_neighbour:
+                pod: cpu-stress
+                cpu_limit_millicores: 500
+                observed_cpu_millicores: "{{ cpu_millicores | int }}"
+                nr_throttled: "{{ nr_throttled | int }}"
+                throttled_usec: "{{ throttled_usec | int }}"
+                restart_count: "{{ stress_restarts | int }}"
+                shop_api_healthy: true
+                mechanism: "cgroup CPU quota throttled noisy neighbour to 500m limit without killing it; shop-api unaffected"
+              autoscaling:
+                baseline_replicas: "{{ expected_replicas | int }}"
+                peak_replicas: "{{ peak_replicas | int }}"
+                peak_cpu_utilization_pct: "{{ peak_cpu_utilization_pct | int }}"
+                time_to_scale_out_s: "{{ time_to_scale_out_s | float }}"
+                time_to_scale_in_s: "{{ time_to_scale_in_s | float }}"
+                load_summary: "{{ load_summary }}"
+                mechanism: "metrics-server → HPA (target 50% of CPU request) → Deployment replicas; scale-down after 30s stabilization"
+
+        - name: Write CPU report JSON
+          ansible.builtin.copy:
+            content: "{{ report | to_nice_json }}"
+            dest: "{{ reports_dir }}/cpu.json"
+            mode: "0644"
+
+        - name: Print CPU summary
+          ansible.builtin.debug:
+            msg:
+              - "CPU NOISY NEIGHBOUR: PASSED — wanted ~4000m, got {{ cpu_millicores }}m (limit 500m), nr_throttled={{ nr_throttled }}, restarts={{ stress_restarts }}, shop-api healthy"
+              - "CPU AUTOSCALING: PASSED — {{ expected_replicas }} → {{ peak_replicas }} replicas in {{ time_to_scale_out_s }}s (peak CPU {{ peak_cpu_utilization_pct }}%), back to {{ expected_replicas }} in {{ time_to_scale_in_s }}s after load stopped; load: {{ load_summary }}"
+
+      rescue:
+        - name: Write failed CPU report JSON
+          ansible.builtin.copy:
+            content: >-
+              {{ {'experiment': experiment_name, 'result': 'failed', 'error': ansible_failed_result.msg | default('unknown')} | to_nice_json }}
+            dest: "{{ reports_dir }}/cpu.json"
+            mode: "0644"
+
+        - name: Fail CPU experiment
+          ansible.builtin.fail:
+            msg: "CPU experiment failed: {{ ansible_failed_result.msg | default('unknown') }}"
+
+      always:
+        - name: Clean up cpu-stress pod if present
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            kind: Pod
+            namespace: "{{ namespace }}"
+            name: cpu-stress
+            wait: true
+
+        - name: Clean up cpu-load Job if present
+          kubernetes.core.k8s:
+            context: "{{ k8s_context }}"
+            state: absent
+            api_version: batch/v1
+            kind: Job
+            namespace: "{{ namespace }}"
+            name: cpu-load
+            wait: true
+            delete_options:
+              propagationPolicy: Foreground
